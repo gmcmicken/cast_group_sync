@@ -1,0 +1,4 @@
+get_membership:
+  fields: {}
+  response:
+    optional: false

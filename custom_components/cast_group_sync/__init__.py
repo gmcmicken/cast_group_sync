@@ -5,15 +5,47 @@ from __future__ import annotations
 from homeassistant.components.media_player import DOMAIN as MEDIA_PLAYER_DOMAIN
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.core import (
+    Event,
+    HomeAssistant,
+    ServiceCall,
+    ServiceResponse,
+    SupportsResponse,
+    callback,
+)
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.service import async_register_admin_service
+from homeassistant.helpers.typing import ConfigType
 
-from .const import CAST_DOMAIN, CONF_HIDDEN
+from .const import CAST_DOMAIN, CONF_HIDDEN, DOMAIN
 from .session import CastSessions
 
 PLATFORMS = [Platform.MEDIA_PLAYER]
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 type CastGroupSyncConfigEntry = ConfigEntry[CastSessions]
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Register the action once, without retaining an entry across reloads."""
+
+    async def get_membership(call: ServiceCall) -> ServiceResponse:
+        entries = hass.config_entries.async_loaded_entries(DOMAIN)
+        if len(entries) != 1:
+            raise HomeAssistantError("Cast Group Sync is not loaded")
+        entry: CastGroupSyncConfigEntry = entries[0]
+        return entry.runtime_data.membership()
+
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        "get_membership",
+        get_membership,
+        supports_response=SupportsResponse.ONLY,
+    )
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: CastGroupSyncConfigEntry) -> bool:
