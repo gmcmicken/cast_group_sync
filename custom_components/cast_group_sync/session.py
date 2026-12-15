@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 import logging
 import re
 from time import monotonic
@@ -39,7 +39,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 
-from .const import CAST_DOMAIN
+from .const import CAST_DOMAIN, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -78,6 +78,17 @@ def as_uuid(value: Any) -> UUID | None:
         return UUID(str(value))
     except ValueError:
         return None
+
+
+def _connected(cast: Chromecast | None) -> bool:
+    """Previously cached receiver details can outlive a connection."""
+    return cast is not None and not _stopped(cast) and cast.socket_client.is_connected
+
+
+def _matches(left: Any, right: Any, attribute: str) -> bool | None:
+    """Compare reported receiver values without publishing their identifiers."""
+    a, b = getattr(left, attribute, None), getattr(right, attribute, None)
+    return a == b if a and b else None
 
 
 def _rank(status: MediaStatus | None) -> int:
@@ -258,6 +269,147 @@ class CastSessions:
                 )
             return []
         return groups
+
+    def membership(self) -> dict[str, Any]:
+        """Report cached group observations before ranking or optimistic changes."""
+        stock = self._stock_entities()
+        registry = er.async_get(self.hass)
+        entry = self._cast_entry()
+        manager = (
+            getattr(entry.runtime_data, "multizone_manager", None) if entry else None
+        )
+        # Unlike _groups(), retain competing reports and missing rosters. Keep
+        # this diagnostic path independent of the inputs used for transport.
+        reports: list[tuple[UUID, Chromecast | None, list[str] | None, str]] = []
+        try:
+            items = list(manager._groups.items())  # noqa: SLF001
+            feed_available = True
+        except (AttributeError, TypeError, RuntimeError):
+            items = []
+            feed_available = False
+        for key, info in items:
+            if (uid := as_uuid(key)) is None:
+                feed_available = False
+                continue
+            cast = info.get("chromecast") if isinstance(info, dict) else None
+            if cast is None:
+                cast = getattr(stock.get(uid), "_chromecast", None)
+            try:
+                raw = list(info["listener"]._mz.members)  # noqa: SLF001
+            except (AttributeError, KeyError, TypeError, RuntimeError):
+                raw = None
+            reports.append((uid, cast, raw, CAST_DOMAIN))
+        stock_reports = {uid for uid, _, _, _ in reports}
+        for uid, group in self._tracked.items():
+            try:
+                raw = list(group.multizone.members)
+            except (AttributeError, TypeError, RuntimeError):
+                raw = None
+            reports.append((uid, group.chromecast, raw, DOMAIN))
+
+        # A stereo pair reports only itself. Don't classify an ambiguous
+        # endpoint as a pair and silently discard its other roster.
+        rosters: dict[UUID, list[UUID]] = {}
+        duplicates: set[UUID] = set()
+        for uid, _, raw, _ in reports:
+            is_pair = raw and len(raw) == 1 and as_uuid(raw[0]) == uid
+            pair = [uid] if is_pair else []
+            if uid in rosters:
+                duplicates.add(uid)
+                if rosters[uid] != pair:
+                    pair = []
+            rosters[uid] = pair
+
+        speakers = {}
+        outputs = {}
+        for uid, entity in stock.items():
+            kind = self._kind(entity, rosters)
+            if kind in (KIND_SPEAKER, KIND_PAIR):
+                speakers[uid] = entity
+                registered = registry.async_get(entity.entity_id)
+                outputs[entity.entity_id] = {
+                    "synced_entity_id": registry.async_get_entity_id(
+                        "media_player", DOMAIN, registered.unique_id
+                    )
+                    if registered
+                    else None,
+                    "available": entity.available,
+                    "overlap": False,
+                }
+            elif kind in (None, KIND_GROUP) and uid not in stock_reports:
+                # A tracked roster isn't a substitute for the stock receiver.
+                if uid in rosters:
+                    duplicates.add(uid)
+                cast = getattr(entity, "_chromecast", None)
+                reports.append((uid, cast, None, CAST_DOMAIN))
+
+        groups = []
+        claims: dict[UUID, set[UUID]] = {}
+        references: dict[UUID, int] = {}
+        for uid, cast, raw, source in reports:
+            if uid in speakers:
+                continue
+            connected = _connected(cast)
+            receiver = cast.status if cast and connected else None
+            media = cast.media_controller.status if cast and connected else None
+            # Never borrow a member's track. It may belong to another group.
+            running = (
+                not cast.is_idle if cast and receiver and receiver.app_id else None
+            )
+            members = {}
+            for value in raw or []:
+                member = as_uuid(value)
+                if member is None or member not in speakers:
+                    continue
+                speaker = speakers[member]
+                peer = getattr(speaker, "_chromecast", None)
+                status = (
+                    peer.status
+                    if running
+                    and speaker.available
+                    and _connected(peer)
+                    and not peer.is_idle
+                    else None
+                )
+                members[speaker.entity_id] = {
+                    "app_match": _matches(status, receiver, "app_id"),
+                    "session_match": _matches(status, receiver, "session_id"),
+                }
+                if running:
+                    claims.setdefault(member, set()).add(uid)
+            groups.append(
+                {
+                    "entity_id": stock[uid].entity_id if uid in stock else None,
+                    "source": source,
+                    "endpoint": references.setdefault(uid, len(references)),
+                    "duplicate": uid in duplicates,
+                    "dynamic": uid not in stock
+                    or bool(
+                        cast
+                        and DYNAMIC_GROUP_NAME.search(
+                            cast.cast_info.friendly_name or ""
+                        )
+                    ),
+                    "connected": connected,
+                    "app_running": running,
+                    "player_state": media.player_state if media else None,
+                    "media_updated_at": (
+                        media.last_updated.isoformat()
+                        if media and media.last_updated
+                        else None
+                    ),
+                    "members": members if raw is not None else None,
+                    "unresolved": len(raw) - len(members) if raw is not None else None,
+                }
+            )
+        for member, owners in claims.items():
+            outputs[speakers[member].entity_id]["overlap"] = len(owners) > 1
+        return {
+            "observed_at": datetime.now(UTC).isoformat(),
+            "cast_feed_available": feed_available,
+            "speakers": outputs,
+            "groups": groups,
+        }
 
     def _cast_info(self, uuid: UUID, speakers: dict[UUID, Any]) -> CastInfo | None:
         if (chromecast := getattr(speakers.get(uuid), "_chromecast", None)) is not None:

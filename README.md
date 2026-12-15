@@ -41,6 +41,56 @@ If the target speaker isn't playing anything, it joins the music playing on one 
 
 Replace the example entity IDs with the ones shown for your speakers in Home Assistant.
 
+## Read group membership in an automation
+
+`cast_group_sync.get_membership` returns the current Cast cache without
+contacting speakers or changing playback. Use it in a script or automation
+with `response_variable`. Calls with a user context require an administrator
+because the response covers the whole Cast installation.
+
+```yaml
+- action: cast_group_sync.get_membership
+  response_variable: cast
+- variables:
+    competing_groups: >-
+      {{ cast.groups | selectattr('app_running', 'eq', true)
+         | selectattr('members', 'mapping')
+         | selectattr('members', 'contains', 'media_player.kitchen')
+         | map(attribute='endpoint') | unique | list }}
+```
+
+Use the built-in Cast entity ID, not the Synced player, in this example.
+The result can include more than one group. For example, a speaker playing
+an audiobook in a smaller group can have a Synced player that mirrors a
+larger music group. `group_members` still shows the session selected for
+control. This action preserves the observations before that choice.
+
+- `speakers` maps built-in speaker and stereo pair IDs to `synced_entity_id`
+  (or `null`), `available` and `overlap`. Overlap means two or more distinct
+  group receivers with running apps list this speaker. `false` does not
+  establish that the speaker is free.
+- `groups` lists observations from Google Cast (`source: cast`) and groups
+  tracked by this integration (`source: cast_group_sync`). Each record has
+  `entity_id` (possibly `null`), `dynamic` (best effort), `connected`,
+  `app_running`, `player_state` and `media_updated_at` from the group itself.
+  `endpoint` is a number local to this response, even for anonymous groups.
+  `duplicate` flags multiple reports for one endpoint; compare them rather
+  than counting them twice. Never reuse the number in a later response or
+  as a service target. A missing entity ID isn't a target.
+- `members` maps built-in player IDs to `app_match` and `session_match`.
+  These compare receiver IDs with the group's, not the media title. Either
+  can be `null` when unavailable. IDs can differ on legitimate followers.
+  `unresolved` counts entries that couldn't be mapped uniquely. A missing
+  report has `members: null` and `unresolved: null`; an empty cache has `{}`.
+- `cast_feed_available` says whether the stock multizone feed could be read.
+  `observed_at` is the time of the lookup, **not** the age of the rosters.
+  A connected receiver may still have stale data. A roster isn't proof of
+  audible playback, and an idle group's roster isn't an active session.
+
+Use the response as evidence, not as a routing decision. Check the relevant
+players again before acting. If reports conflict or are incomplete, don't
+stop a group, rejoin a speaker or pick a winner based on this response alone.
+
 ## Limitations
 
 - Adding speakers only works when the app allows it (YouTube Music does). If an app doesn't, the action fails with an error that says so.

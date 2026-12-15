@@ -1,4 +1,10 @@
 {
+  "services": {
+    "get_membership": {
+      "name": "Get Cast membership",
+      "description": "Returns the speaker inventory and cached Cast group reports, including overlapping memberships, without controlling playback."
+    }
+  },
   "config": {
     "step": {
       "user": {
